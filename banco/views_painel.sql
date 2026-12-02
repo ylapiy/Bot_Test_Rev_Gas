@@ -29,11 +29,7 @@ from (
          concat_ws(' | ', coalesce(c.nome, '(sem nome)'), revgas.mascarar_telefone(c.telefone),
                    case when c.pin_hash is not null then 'tem PIN' else 'sem PIN' end,
                    case when c.pin_bloqueado_ate > now() then 'BLOQUEADO' end,
-                   case when c.verificado_ate > now() then 'verificado agora' end,
-                   'API: ' || coalesce(c.revgas_situacao, 'não verificado'),
-                   case when c.revgas_enviado_em is not null then 'enviado à API' end,
-                   case when c.revgas_envio_erro is not null then 'ERRO ENVIO' end,
-                   case when c.revgas_customer_id is not null then 'Customer ' || c.revgas_customer_id end) as resumo
+                   case when c.verificado_ate > now() then 'verificado agora' end) as resumo
     from revgas.clientes c
   union all
   select 2, 'enderecos', e.id, e.criado_em,

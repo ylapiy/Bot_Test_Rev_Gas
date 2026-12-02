@@ -1,7 +1,8 @@
 # Arquivos com senha, token ou dados pessoais nunca entram no repositório
-/privado-com-env/
+privado-com-env/
 *.env
 .env*
 revgas_supabase.sql
-revgas-chatbot-v5.json
+revgas-chatbot-v*.json
+!revgas-chatbot-v*-limpo.json
 simulador-revgas.html
