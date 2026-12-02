@@ -7,6 +7,8 @@
 --  O script pode ser rodado de novo sem apagar dados (idempotente).
 --  v2: alinhado à especificação OpenAPI da RevGás (https://revgas.stoplight.io),
 --      para o banco funcionar como CACHE da API (Customer, Product, Sale).
+--  v3: verificação regular dos clientes na API (GET /customers) e cache diário
+--      das formas de pagamento (GET /payment-types) e bandeiras (GET /card-brands).
 -- =====================================================================
 
 -- ---------------------------------------------------------------------
@@ -46,6 +48,9 @@ create table if not exists revgas.clientes (
   verificado_ate       timestamptz,                -- sessão verificada por PIN (30 min)
   consentimento_lgpd_em timestamptz,               -- quando aceitou o uso dos dados
   revgas_customer_id   bigint unique,              -- Customer.id na API RevGás (quando houver)
+  revgas_verificado_em timestamptz,                -- última verificação em GET /customers
+  revgas_situacao      text check (revgas_situacao in ('encontrado','nao_encontrado','sem_permissao','erro')),
+  revgas_ultima_compra timestamptz,                -- Customer.last_sale
   -- De propósito NÃO guardamos cpf, rg, sexo nem aniversário (existem no Customer da API):
   -- o bot não precisa deles (minimização de dados, LGPD).
   criado_em            timestamptz not null default now(),
@@ -96,6 +101,8 @@ create table if not exists revgas.pedidos (
   forma_pagamento   text not null
                     check (forma_pagamento in ('PIX','MONEY','CARTAO_DE_DEBITO','CARTAO_DE_CREDITO')),
   troco_para        numeric(10,2) check (troco_para is null or troco_para > 0),
+  bandeira_cartao   text check (bandeira_cartao in ('VISA','MASTERCARD','AMERICAN_EXPRESS','SOROCRED',
+                                'DINERS_CLUB','ELO','HIPERCARD','AURA','CABAL','OUTROS')),  -- SalePayment.card_brand
   valor_total       numeric(10,2) not null check (valor_total > 0),
   revgas_venda_id   bigint,
   erro_api          text,
@@ -146,6 +153,24 @@ create table if not exists revgas.eventos_seguranca (
   criado_em   timestamptz not null default now()
 );
 
+-- Cache das formas de pagamento da revenda (GET /payment-types, atualizado 1x por dia)
+create table if not exists revgas.formas_pagamento (
+  api_id         bigint primary key,                -- PaymentType.id (por estabelecimento)
+  payment_type   text not null,                     -- MONEY, PIX, CARTAO_DE_DEBITO...
+  descricao      text,
+  ativo          boolean not null default true,     -- status = ACTIVE
+  atualizado_em  timestamptz not null default now()
+);
+
+-- Cache das bandeiras de cartão aceitas (GET /card-brands, atualizado 1x por dia)
+create table if not exists revgas.bandeiras_cartao (
+  api_id         bigint primary key,                -- CardBrand.id
+  card_brand     text not null,                     -- VISA, MASTERCARD, ELO...
+  descricao      text,
+  ativo          boolean not null default true,
+  atualizado_em  timestamptz not null default now()
+);
+
 -- Memória do agente (formato usado pelo nó "Postgres Chat Memory" do n8n)
 create table if not exists revgas_memoria.n8n_chat_histories (
   id          serial primary key,
@@ -182,6 +207,14 @@ alter table revgas.pedidos   add column if not exists entregador_nome text;
 alter table revgas.pedidos   add column if not exists entregue_em timestamptz;
 alter table revgas.pedidos   add column if not exists sincronizado_em timestamptz;
 alter table revgas.pedido_itens add column if not exists desconto numeric(10,2) not null default 0;
+-- v3
+alter table revgas.clientes add column if not exists revgas_verificado_em timestamptz;
+alter table revgas.clientes add column if not exists revgas_situacao text
+  check (revgas_situacao in ('encontrado','nao_encontrado','sem_permissao','erro'));
+alter table revgas.clientes add column if not exists revgas_ultima_compra timestamptz;
+alter table revgas.pedidos  add column if not exists bandeira_cartao text
+  check (bandeira_cartao in ('VISA','MASTERCARD','AMERICAN_EXPRESS','SOROCRED','DINERS_CLUB','ELO',
+                             'HIPERCARD','AURA','CABAL','OUTROS'));
 do $$
 begin
   update revgas.pedidos set status = 'recebido' where status in ('saiu_para_entrega','entregue');
@@ -399,10 +432,11 @@ language plpgsql security definer set search_path = revgas, extensions as $$
 declare
   v_cli bigint; v_end bigint; v_ped bigint; v_prod revgas.produtos%rowtype;
   v_qtd int; v_total numeric(10,2); v_pag text; v_troco numeric(10,2); v_exist jsonb;
+  v_band text;
 begin
   if p->>'chave_idempotencia' is not null then
     select jsonb_build_object('pedido_id', pe.id, 'duplicado', true, 'valor_total', pe.valor_total,
-             'pagamento', pe.forma_pagamento, 'troco_para', pe.troco_para,
+             'pagamento', pe.forma_pagamento, 'bandeira', pe.bandeira_cartao, 'troco_para', pe.troco_para,
              'produto', pr.nome, 'api_product_id', pr.api_product_id,
              'quantidade', i.quantidade, 'preco_unitario', i.preco_unitario)
       into v_exist
@@ -426,9 +460,22 @@ begin
   v_qtd := coalesce(nullif(p->>'quantidade', '')::int, 1);
   if v_qtd < 1 or v_qtd > 10 then return jsonb_build_object('erro', 'quantidade_invalida'); end if;
 
+  -- forma de pagamento: só as que a revenda aceita hoje (cache de GET /payment-types)
   v_pag := upper(coalesce(p->>'pagamento', ''));
-  if v_pag not in ('PIX','MONEY','CARTAO_DE_DEBITO','CARTAO_DE_CREDITO') then
+  if not exists (select 1 from jsonb_array_elements(revgas.formas_pagamento_ativas()->'formas') f
+                  where f->>'codigo' = v_pag) then
     return jsonb_build_object('erro', 'pagamento_invalido');
+  end if;
+  -- bandeira: só para cartão e só as aceitas (cache de GET /card-brands)
+  v_band := nullif(upper(regexp_replace(coalesce(p->>'bandeira', ''), '[^A-Za-z_]', '', 'g')), '');
+  if v_band = 'MASTER' then v_band := 'MASTERCARD'; end if;
+  if v_band = 'AMEX' then v_band := 'AMERICAN_EXPRESS'; end if;
+  if v_pag not in ('CARTAO_DE_DEBITO','CARTAO_DE_CREDITO') then
+    v_band := null;
+  elsif v_band is not null and not exists (
+          select 1 from jsonb_array_elements(revgas.formas_pagamento_ativas()->'bandeiras') b
+           where b->>'codigo' = v_band) then
+    return jsonb_build_object('erro', 'bandeira_invalida');
   end if;
   v_total := v_prod.preco * v_qtd;
   v_troco := revgas.ler_valor(p->>'troco');
@@ -453,9 +500,9 @@ begin
           nullif(regexp_replace(coalesce(p->>'cep', ''), '\D', '', 'g'), ''), true)
   returning id into v_end;
 
-  insert into revgas.pedidos (cliente_id, endereco_id, forma_pagamento, troco_para, valor_total,
+  insert into revgas.pedidos (cliente_id, endereco_id, forma_pagamento, bandeira_cartao, troco_para, valor_total,
                               observacoes, sessao, chave_idempotencia)
-  values (v_cli, v_end, v_pag, v_troco, v_total, nullif(left(p->>'observacoes', 255), ''),
+  values (v_cli, v_end, v_pag, v_band, v_troco, v_total, nullif(left(p->>'observacoes', 255), ''),
           p->>'sessao', p->>'chave_idempotencia')
   returning id into v_ped;
   insert into revgas.pedido_itens (pedido_id, produto_id, quantidade, preco_unitario)
@@ -464,7 +511,7 @@ begin
   return jsonb_build_object('pedido_id', v_ped, 'duplicado', false,
     'produto', v_prod.nome, 'api_product_id', v_prod.api_product_id,
     'quantidade', v_qtd, 'preco_unitario', v_prod.preco, 'valor_total', v_total,
-    'pagamento', v_pag, 'troco_para', v_troco);
+    'pagamento', v_pag, 'bandeira', v_band, 'troco_para', v_troco);
 exception when check_violation or invalid_text_representation or numeric_value_out_of_range
                or string_data_right_truncation or raise_exception then
   return jsonb_build_object('erro', 'dados_invalidos', 'detalhe', sqlerrm);
@@ -500,7 +547,8 @@ returns jsonb language sql stable security definer set search_path = revgas, ext
                    'quantity', i.quantidade, 'value', i.preco_unitario))
                    from revgas.pedido_itens i join revgas.produtos pr on pr.id = i.produto_id
                   where i.pedido_id = p.id),
-    'payments', jsonb_build_array(jsonb_build_object('payment_type', p.forma_pagamento, 'value', p.valor_total)),
+    'payments', jsonb_build_array(jsonb_strip_nulls(jsonb_build_object('payment_type', p.forma_pagamento,
+                  'value', p.valor_total, 'card_brand', p.bandeira_cartao))),
     'channel', p.canal, 'origin', 'INTEGRATION', 'option', 'NORMAL', 'broadcast', 'NONE'))
   from revgas.pedidos p
   join revgas.clientes c on c.id = p.cliente_id
@@ -578,6 +626,145 @@ begin
 end $$;
 
 -- ---------------------------------------------------------------------
+-- 7b. Sincronização com a API: formas de pagamento, bandeiras e clientes
+-- ---------------------------------------------------------------------
+-- Formas que o BOT oferece = as ativas na revenda (cache) ∩ as que o bot sabe tratar.
+-- Se o cache ainda estiver vazio, usa as 4 padrão.
+create or replace function revgas.formas_pagamento_ativas() returns jsonb
+language sql stable security definer set search_path = revgas, extensions as $$
+  with suportadas(codigo, padrao, ordem) as (values
+    ('PIX', 'Pix', 1), ('MONEY', 'Dinheiro', 2),
+    ('CARTAO_DE_DEBITO', 'Cartão de débito', 3), ('CARTAO_DE_CREDITO', 'Cartão de crédito', 4)),
+  tem_cache as (select exists (select 1 from revgas.formas_pagamento) as sim)
+  select jsonb_build_object(
+    'fonte', case when (select sim from tem_cache) then 'api' else 'padrao' end,
+    'formas', coalesce((
+       select jsonb_agg(jsonb_build_object('codigo', s.codigo, 'descricao', s.padrao) order by s.ordem)
+         from suportadas s
+        where not (select sim from tem_cache)
+           or exists (select 1 from revgas.formas_pagamento f where f.payment_type = s.codigo and f.ativo)), '[]'::jsonb),
+    'bandeiras', coalesce((
+       select jsonb_agg(jsonb_build_object('codigo', b.card_brand, 'descricao', coalesce(b.descricao, b.card_brand))
+                        order by b.card_brand)
+         from revgas.bandeiras_cartao b where b.ativo), '[]'::jsonb))
+$$;
+
+-- Atualiza o cache com o "data" de GET /payment-types. O que sumiu da API fica inativo.
+create or replace function revgas.sincronizar_formas_pagamento(p_dados jsonb) returns int
+language plpgsql security definer set search_path = revgas, extensions as $$
+declare n int;
+begin
+  if jsonb_typeof(p_dados) <> 'array' or jsonb_array_length(p_dados) = 0 then return 0; end if;
+  insert into revgas.formas_pagamento (api_id, payment_type, descricao, ativo, atualizado_em)
+  select (x->>'id')::bigint, x->>'payment_type', left(x->>'payment_type_description', 120),
+         coalesce(x->>'status', 'ACTIVE') = 'ACTIVE', now()
+    from jsonb_array_elements(p_dados) x
+   where x->>'id' ~ '^[0-9]+$' and coalesce(x->>'payment_type', '') <> ''
+  on conflict (api_id) do update set payment_type = excluded.payment_type, descricao = excluded.descricao,
+         ativo = excluded.ativo, atualizado_em = now();
+  get diagnostics n = row_count;
+  update revgas.formas_pagamento set ativo = false, atualizado_em = now()
+   where api_id not in (select (x->>'id')::bigint from jsonb_array_elements(p_dados) x where x->>'id' ~ '^[0-9]+$');
+  return n;
+end $$;
+
+-- Atualiza o cache com o "data" de GET /card-brands.
+create or replace function revgas.sincronizar_bandeiras(p_dados jsonb) returns int
+language plpgsql security definer set search_path = revgas, extensions as $$
+declare n int;
+begin
+  if jsonb_typeof(p_dados) <> 'array' or jsonb_array_length(p_dados) = 0 then return 0; end if;
+  insert into revgas.bandeiras_cartao (api_id, card_brand, descricao, ativo, atualizado_em)
+  select (x->>'id')::bigint, x->>'card_brand', left(x->>'card_brand_description', 120),
+         coalesce(x->>'status', 'ACTIVE') = 'ACTIVE', now()
+    from jsonb_array_elements(p_dados) x
+   where x->>'id' ~ '^[0-9]+$' and coalesce(x->>'card_brand', '') <> ''
+  on conflict (api_id) do update set card_brand = excluded.card_brand, descricao = excluded.descricao,
+         ativo = excluded.ativo, atualizado_em = now();
+  get diagnostics n = row_count;
+  update revgas.bandeiras_cartao set ativo = false, atualizado_em = now()
+   where api_id not in (select (x->>'id')::bigint from jsonb_array_elements(p_dados) x where x->>'id' ~ '^[0-9]+$');
+  return n;
+end $$;
+
+-- Clientes que precisam ser conferidos na API (nunca verificados ou há mais de 24 h).
+-- Devolve só o telefone, no formato da API (55 + DDD + número).
+create or replace function revgas.clientes_para_verificar(p_limite int default 20)
+returns table (telefone text, telefone_api text)
+language sql stable security definer set search_path = revgas, extensions as $$
+  select c.telefone, '55' || c.telefone
+    from revgas.clientes c
+   where c.telefone ~ '^[0-9]{10,11}$'
+     and (c.revgas_verificado_em is null or c.revgas_verificado_em < now() - interval '24 hours')
+   order by c.revgas_verificado_em nulls first, c.id
+   limit least(greatest(coalesce(p_limite, 20), 1), 50)
+$$;
+
+-- Grava o resultado de GET /customers?phone=... para um cliente.
+-- Guarda só o vínculo (id), o nome se faltar, a data da última compra e o endereço se não houver.
+-- CPF, RG, e-mail, sexo e aniversário da API NÃO são copiados (minimização de dados).
+create or replace function revgas.sincronizar_cliente(p_telefone text, p_status int, p_dados jsonb)
+returns jsonb language plpgsql security definer set search_path = revgas, extensions as $$
+declare
+  v_tel text := revgas.normalizar_telefone(p_telefone);
+  v_cli revgas.clientes%rowtype; x jsonb; v_api_id bigint; v_ult timestamptz;
+begin
+  select * into v_cli from revgas.clientes where telefone = v_tel;
+  if not found then return jsonb_build_object('resultado', 'cliente_local_inexistente'); end if;
+
+  if p_status in (401, 403) then
+    update revgas.clientes set revgas_situacao = 'sem_permissao', revgas_verificado_em = now() where id = v_cli.id;
+    return jsonb_build_object('resultado', 'sem_permissao');
+  elsif p_status is distinct from 200 then
+    update revgas.clientes set revgas_situacao = 'erro', revgas_verificado_em = now() - interval '23 hours'
+     where id = v_cli.id;                                   -- tenta de novo em ~1 hora
+    return jsonb_build_object('resultado', 'erro', 'status', p_status);
+  end if;
+
+  -- procura o registro cujo telefone bate (com ou sem 55, com ou sem o 9)
+  select e into x from jsonb_array_elements(case when jsonb_typeof(p_dados) = 'array' then p_dados else '[]' end) e
+   where exists (select 1 from jsonb_array_elements_text(coalesce(e->'phones', '[]')) ph
+                  where revgas.normalizar_telefone(ph) = v_tel
+                     or (length(v_tel) = 11 and revgas.normalizar_telefone(ph) = left(v_tel, 2) || substr(v_tel, 4)))
+   order by (e->>'last_sale') desc nulls last
+   limit 1;
+
+  if x is null then
+    update revgas.clientes set revgas_situacao = 'nao_encontrado', revgas_verificado_em = now() where id = v_cli.id;
+    return jsonb_build_object('resultado', 'nao_encontrado');
+  end if;
+
+  v_api_id := nullif(x->>'id', '')::bigint;
+  begin v_ult := nullif(x->>'last_sale', '')::timestamptz; exception when others then v_ult := null; end;
+
+  update revgas.clientes
+     set revgas_customer_id = case when exists (select 1 from revgas.clientes o
+                                                 where o.revgas_customer_id = v_api_id and o.id <> v_cli.id)
+                                   then revgas_customer_id else v_api_id end,
+         nome = coalesce(nome, nullif(left(x->>'name', 120), '')),
+         revgas_ultima_compra = coalesce(v_ult, revgas_ultima_compra),
+         revgas_situacao = 'encontrado', revgas_verificado_em = now()
+   where id = v_cli.id;
+
+  if not exists (select 1 from revgas.enderecos where cliente_id = v_cli.id)
+     and char_length(coalesce(x->>'location', '')) >= 2 and coalesce(x->>'number', '') <> ''
+     and char_length(coalesce(x->>'neighborhood', '')) >= 2 then
+    insert into revgas.enderecos (cliente_id, rua, numero, bairro, cidade, uf, complemento, referencia, cep, principal)
+    values (v_cli.id, left(x->>'location', 160), left(x->>'number', 20), left(x->>'neighborhood', 80),
+            coalesce(nullif(left(x->>'city', 80), ''), 'Teresina'),
+            case when upper(coalesce(x->>'state_federation', '')) ~ '^[A-Z]{2}$'
+                 then upper(x->>'state_federation') else 'PI' end,
+            nullif(left(x->>'complement', 120), ''), nullif(left(x->>'landmark', 160), ''),
+            case when regexp_replace(coalesce(x->>'postal_code', ''), '\D', '', 'g') ~ '^[0-9]{8}$'
+                 then regexp_replace(x->>'postal_code', '\D', '', 'g') end, true);
+  end if;
+
+  insert into revgas.eventos_seguranca (cliente_id, tipo, detalhe)
+  values (v_cli.id, 'cliente_verificado_api', 'Customer ' || v_api_id);
+  return jsonb_build_object('resultado', 'encontrado', 'revgas_customer_id', v_api_id);
+end $$;
+
+-- ---------------------------------------------------------------------
 -- 8. LGPD: apagar dados antigos e atender pedido de exclusão
 -- ---------------------------------------------------------------------
 create or replace function revgas.limpar_dados_antigos() returns jsonb
@@ -641,7 +828,7 @@ do $$
 declare t text;
 begin
   foreach t in array array['clientes','enderecos','produtos','pedidos','pedido_itens','mensagens',
-                           'chamados','eventos_seguranca'] loop
+                           'chamados','eventos_seguranca','formas_pagamento','bandeiras_cartao'] loop
     execute format('alter table revgas.%I enable row level security', t);
   end loop;
   alter table revgas_memoria.n8n_chat_histories enable row level security;
@@ -676,6 +863,9 @@ grant execute on function
   revgas.registrar_pedido(jsonb), revgas.atualizar_envio_revgas(bigint, bigint, text),
   revgas.corpo_venda_api(bigint, bigint, bigint), revgas.sincronizar_produtos(jsonb),
   revgas.sincronizar_venda(jsonb), revgas.vendas_em_aberto(),
+  revgas.formas_pagamento_ativas(), revgas.sincronizar_formas_pagamento(jsonb),
+  revgas.sincronizar_bandeiras(jsonb), revgas.clientes_para_verificar(int),
+  revgas.sincronizar_cliente(text, int, jsonb),
   revgas.registrar_mensagem(text, text, text, text, text), revgas.abrir_chamado(text, text, text)
 to n8n_bot;
 -- garantir_cliente, limpar_dados_antigos e anonimizar_cliente ficam só para o administrador.
@@ -696,3 +886,119 @@ on conflict (codigo) do nothing;
 --     Database → Extensions → pg_cron → Enable). Depois rode:
 --   select cron.schedule('revgas-limpeza', '0 6 * * *', 'select revgas.limpar_dados_antigos()');
 -- ---------------------------------------------------------------------
+
+-- ---------------------------------------------------------------------
+-- 13. Painel: ver todas as tabelas de uma vez (select * from revgas.v_todas_tabelas)
+-- ---------------------------------------------------------------------
+-- Quantos registros tem cada tabela e quando foi o último
+create or replace view revgas.v_resumo_tabelas with (security_invoker = on) as
+          select 1 as ordem, 'clientes' as tabela, count(*) as registros, max(criado_em) as ultimo_registro from revgas.clientes
+union all select 2, 'enderecos',          count(*), max(criado_em) from revgas.enderecos
+union all select 3, 'produtos',           count(*), max(atualizado_em) from revgas.produtos
+union all select 4, 'pedidos',            count(*), max(criado_em) from revgas.pedidos
+union all select 5, 'pedido_itens',       count(*), null::timestamptz from revgas.pedido_itens
+union all select 6, 'mensagens',          count(*), max(criado_em) from revgas.mensagens
+union all select 7, 'chamados',           count(*), max(criado_em) from revgas.chamados
+union all select 8, 'eventos_seguranca',  count(*), max(criado_em) from revgas.eventos_seguranca
+union all select 9, 'memoria_do_agente',  count(*), max(criado_em) from revgas_memoria.n8n_chat_histories
+union all select 10, 'formas_pagamento',  count(*), max(atualizado_em) from revgas.formas_pagamento
+union all select 11, 'bandeiras_cartao',  count(*), max(atualizado_em) from revgas.bandeiras_cartao
+order by ordem;
+
+-- Todas as tabelas numa lista só: tabela | id | quando | resumo
+create or replace view revgas.v_todas_tabelas with (security_invoker = on) as
+select tabela, id, to_char(quando at time zone 'America/Fortaleza', 'DD/MM/YYYY HH24:MI:SS') as quando, resumo
+from (
+  select 1 as ordem, 'clientes' as tabela, c.id, c.criado_em as quando,
+         concat_ws(' | ', coalesce(c.nome, '(sem nome)'), revgas.mascarar_telefone(c.telefone),
+                   case when c.pin_hash is not null then 'tem PIN' else 'sem PIN' end,
+                   case when c.pin_bloqueado_ate > now() then 'BLOQUEADO' end,
+                   case when c.verificado_ate > now() then 'verificado agora' end,
+                   'API: ' || coalesce(c.revgas_situacao, 'não verificado'),
+                   case when c.revgas_customer_id is not null then 'Customer ' || c.revgas_customer_id end) as resumo
+    from revgas.clientes c
+  union all
+  select 2, 'enderecos', e.id, e.criado_em,
+         concat_ws(' | ', 'cliente ' || e.cliente_id, e.bairro, e.cidade || '/' || e.uf,
+                   case when e.principal then 'principal' end)
+    from revgas.enderecos e
+  union all
+  select 3, 'produtos', p.id, p.atualizado_em,
+         concat_ws(' | ', p.codigo, p.nome, 'R$ ' || p.preco, 'API id ' || p.api_product_id,
+                   'estoque ' || coalesce(p.estoque::text, '?'), case when not p.ativo then 'inativo' end)
+    from revgas.produtos p
+  union all
+  select 4, 'pedidos', p.id, p.criado_em,
+         concat_ws(' | ', 'cliente ' || p.cliente_id, 'R$ ' || p.valor_total, p.forma_pagamento, p.bandeira_cartao,
+                   case when p.troco_para is not null then 'troco p/ R$ ' || p.troco_para end,
+                   'status ' || p.status, 'RevGás ' || coalesce(p.status_revgas, '-'),
+                   case when p.revgas_venda_id is not null then 'venda ' || p.revgas_venda_id end,
+                   case when p.erro_api is not null then 'ERRO API' end)
+    from revgas.pedidos p
+  union all
+  select 5, 'pedido_itens', i.id, pe.criado_em,
+         concat_ws(' | ', 'pedido ' || i.pedido_id, i.quantidade || 'x ' || pr.nome, 'R$ ' || i.preco_unitario || ' cada')
+    from revgas.pedido_itens i
+    join revgas.pedidos pe on pe.id = i.pedido_id
+    join revgas.produtos pr on pr.id = i.produto_id
+  union all
+  select 6, 'mensagens', m.id, m.criado_em,
+         concat_ws(' | ', revgas.mascarar_telefone(m.sessao), m.direcao, coalesce(m.intencao, '-'), left(m.texto, 150))
+    from revgas.mensagens m
+  union all
+  select 7, 'chamados', ch.id, ch.criado_em,
+         concat_ws(' | ', ch.motivo, ch.status, 'cliente ' || coalesce(ch.cliente_id::text, '?'), left(ch.mensagem, 150))
+    from revgas.chamados ch
+  union all
+  select 8, 'eventos_seguranca', ev.id, ev.criado_em,
+         concat_ws(' | ', ev.tipo, 'cliente ' || coalesce(ev.cliente_id::text, '?'))
+    from revgas.eventos_seguranca ev
+  union all
+  select 9, 'memoria_do_agente', h.id, h.criado_em,
+         concat_ws(' | ', revgas.mascarar_telefone(h.session_id), h.message->>'type',
+                   left(coalesce(h.message->'data'->>'content', h.message::text), 150))
+    from revgas_memoria.n8n_chat_histories h
+  union all
+  select 10, 'formas_pagamento', f.api_id, f.atualizado_em,
+         concat_ws(' | ', f.payment_type, f.descricao, case when f.ativo then 'ativa' else 'inativa' end)
+    from revgas.formas_pagamento f
+  union all
+  select 11, 'bandeiras_cartao', b.api_id, b.atualizado_em,
+         concat_ws(' | ', b.card_brand, b.descricao, case when b.ativo then 'ativa' else 'inativa' end)
+    from revgas.bandeiras_cartao b
+) t
+order by ordem, t.quando desc;
+
+-- As views ficam só para o administrador (SQL Editor). O bot e a API pública não as acessam.
+revoke all on revgas.v_resumo_tabelas, revgas.v_todas_tabelas from public, anon, authenticated;
+
+-- Todas as tabelas com TODAS as colunas (coluna "dados" em JSON). Telefone mascarado, sem hash do PIN.
+create or replace view revgas.v_tabelas_completas with (security_invoker = on) as
+select tabela, id, dados
+from (
+  select 1 as ordem, 'clientes' as tabela, c.id,
+         (to_jsonb(c) - 'pin_hash' - 'telefone')
+           || jsonb_build_object('telefone', revgas.mascarar_telefone(c.telefone),
+                                 'tem_pin', c.pin_hash is not null) as dados
+    from revgas.clientes c
+  union all select 2, 'enderecos',         e.id,  to_jsonb(e)  from revgas.enderecos e
+  union all select 3, 'produtos',          p.id,  to_jsonb(p)  from revgas.produtos p
+  union all select 4, 'pedidos',           p.id,
+         to_jsonb(p) - 'sessao' - 'chave_idempotencia' || jsonb_build_object('sessao', revgas.mascarar_telefone(p.sessao))
+    from revgas.pedidos p
+  union all select 5, 'pedido_itens',      i.id,  to_jsonb(i)  from revgas.pedido_itens i
+  union all select 6, 'mensagens',         m.id,
+         to_jsonb(m) - 'sessao' || jsonb_build_object('sessao', revgas.mascarar_telefone(m.sessao))
+    from revgas.mensagens m
+  union all select 7, 'chamados',          ch.id, to_jsonb(ch) from revgas.chamados ch
+  union all select 8, 'eventos_seguranca', ev.id, to_jsonb(ev) from revgas.eventos_seguranca ev
+  union all select 9, 'memoria_do_agente', h.id,
+         to_jsonb(h) - 'session_id' || jsonb_build_object('session_id', revgas.mascarar_telefone(h.session_id))
+    from revgas_memoria.n8n_chat_histories h
+  union all select 10, 'formas_pagamento', f.api_id, to_jsonb(f) from revgas.formas_pagamento f
+  union all select 11, 'bandeiras_cartao', b.api_id, to_jsonb(b) from revgas.bandeiras_cartao b
+) t
+order by ordem, id;
+
+revoke all on revgas.v_tabelas_completas from public, anon, authenticated;
+

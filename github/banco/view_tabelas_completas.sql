@@ -1,4 +1,10 @@
-
+-- =====================================================================
+--  RevGás – TODAS as tabelas, com TODAS as colunas, numa consulta só
+--  Rode este arquivo uma vez. Depois:
+--     select * from revgas.v_tabelas_completas;
+--  Cada linha = um registro de alguma tabela; a coluna "dados" traz todas as colunas dele.
+--  Telefone mascarado e hash do PIN removido.
+-- =====================================================================
 create or replace view revgas.v_tabelas_completas with (security_invoker = on) as
 select tabela, id, dados
 from (
@@ -21,9 +27,14 @@ from (
   union all select 9, 'memoria_do_agente', h.id,
          to_jsonb(h) - 'session_id' || jsonb_build_object('session_id', revgas.mascarar_telefone(h.session_id))
     from revgas_memoria.n8n_chat_histories h
+  union all select 10, 'formas_pagamento', f.api_id, to_jsonb(f) from revgas.formas_pagamento f
+  union all select 11, 'bandeiras_cartao', b.api_id, to_jsonb(b) from revgas.bandeiras_cartao b
 ) t
 order by ordem, id;
 
 revoke all on revgas.v_tabelas_completas from public, anon, authenticated;
 
-select * from revgas.v_tabelas_completas;
+-- Para usar (selecione uma linha e aperte Ctrl+Enter):
+-- select * from revgas.v_tabelas_completas;
+-- select * from revgas.v_tabelas_completas where tabela = 'pedidos';
+-- select tabela, count(*) from revgas.v_tabelas_completas group by tabela order by tabela;

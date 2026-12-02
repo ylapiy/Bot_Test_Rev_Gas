@@ -35,12 +35,18 @@ flowchart LR
     M -->|pedido confirmado| DB
     DB -->|corpo da venda| API[API RevGás<br/>POST /sales]
     M -->|resposta| C
-    S[Agendamento<br/>a cada 10 min] -->|GET /products<br/>GET /sales/id| API
+    S[Agendamentos<br/>10 min · 1 h · diário] -->|GET /products, /sales/id<br/>/customers<br/>/payment-types, /card-brands| API
     S -->|atualiza cache| DB
 ```
 
 - O **banco** é a fonte rápida de dados: catálogo, estoque, clientes, pedidos e memória da conversa.
-- A **API RevGás** recebe as vendas. Estoque e status de entrega são copiados para o banco a cada 10 minutos, então o bot nunca espera a API para responder.
+- A **API RevGás** recebe as vendas e é copiada para o banco em três ritmos, então o bot nunca espera a API para responder:
+
+| Frequência | O que é verificado | Endpoint |
+| --- | --- | --- |
+| A cada 10 minutos | estoque dos produtos e status das vendas em aberto | `GET /products`, `GET /sales/{id}` |
+| A cada hora | até 20 clientes por vez; cada cliente é conferido no máximo 1 vez por dia | `GET /customers?phone=` |
+| Todo dia às 6h | formas de pagamento e bandeiras de cartão aceitas pela revenda | `GET /payment-types`, `GET /card-brands` |
 - A **IA** conversa e coleta dados. **Preço, total, regras de PIN e permissões ficam no banco**, não no prompt.
 
 ---
@@ -51,7 +57,7 @@ flowchart LR
 | --- | --- |
 | **Banco de dados** | Schema `revgas` no Supabase, com clientes, endereços, produtos, pedidos, itens, mensagens, chamados, eventos de segurança e memória do agente. |
 | **Migrar o n8n para o banco** | O fluxo lê e grava tudo no Postgres. A memória do agente também fica no banco (não se perde quando o n8n reinicia). |
-| **Banco como cache da API** | Tabelas alinhadas à especificação OpenAPI da RevGás (`Product`, `Sale`, `SaleItem`, `Customer`). Sincronização automática de estoque e status. |
+| **Banco como cache da API** | Tabelas alinhadas à especificação OpenAPI da RevGás (`Product`, `Sale`, `SaleItem`, `Customer`, `PaymentType`, `CardBrand`). Sincronização automática de estoque, status de venda, clientes, formas de pagamento e bandeiras. |
 | **Reformular mensagens de pedido** | Resumo, confirmação, erros e pedido de PIN são **modelos fixos**, montados com os dados do banco. |
 | **Segurança dos dados** | Usuário de banco com permissão mínima, RLS, consultas com parâmetros, telefone mascarado, LGPD (retenção e anonimização). |
 | **Confirmação de identidade** | PIN de 4 dígitos (hash bcrypt), verificação válida por 30 minutos e bloqueio de 15 minutos após 3 erros. |
@@ -66,15 +72,15 @@ Também estão implementadas técnicas de IA conversacional: Tool Calling, RAG, 
 
 ```
 banco/
-  revgas_supabase.sql          # cria todo o banco (rode primeiro)
+  revgas_supabase-limpo.sql    # cria todo o banco (rode primeiro)
   views_painel.sql             # views de resumo para o SQL Editor
   view_tabelas_completas.sql   # view com todas as tabelas e colunas
   consultas_revgas.sql         # consultas de conferência e análise
   usar_views_painel.sql        # consultas prontas usando as views
 n8n/
-  revgas-chatbot-v4.json       # fluxo do n8n (importar)
+  revgas-chatbot-v5-limpo.json # fluxo do n8n (importar)
 simulador/
-  simulador-revgas.html        # simulador de WhatsApp (abrir no navegador)
+  simulador-revgas-limpo.html  # simulador de WhatsApp (abrir no navegador)
 README.md
 ```
 
@@ -101,7 +107,7 @@ README.md
 
 ### 1. Banco (Supabase)
 1. Crie um projeto no Supabase.
-2. Abra `banco/revgas_supabase.sql`, troque `TROQUE_ESTA_SENHA` por uma senha forte (só letras e números) e rode tudo no **SQL Editor**.
+2. Abra `banco/revgas_supabase-limpo.sql`, troque `TROQUE_ESTA_SENHA` por uma senha forte (só letras e números) e rode tudo no **SQL Editor**.
 3. Rode também `banco/views_painel.sql` e `banco/view_tabelas_completas.sql`.
 
 O script cria o schema `revgas`, as tabelas, as funções, os produtos de exemplo e o usuário restrito `n8n_bot`. Ele pode ser rodado de novo sem apagar dados.
@@ -116,16 +122,16 @@ O script cria o schema `revgas`, as tabelas, as funções, os produtos de exempl
 > Use o **Session pooler**: a conexão direta do Supabase é só IPv6 e o n8n Cloud não alcança.
 
 ### 3. Fluxo
-1. Importe `n8n/revgas-chatbot-v4.json` (**Workflows → Import from File**).
+1. Importe `n8n/revgas-chatbot-v5-limpo.json` (**Workflows → Import from File**).
 2. Abra os nós com alerta e escolha as credenciais.
 3. Execute o gatilho **Carregar base de conhecimento**, para carregar os documentos da busca vetorial.
-4. Execute o gatilho **A cada 10 minutos**, para trazer o estoque da API.
+4. Execute uma vez os gatilhos **Todo dia às 6h** (formas de pagamento e bandeiras), **A cada 10 minutos** (estoque) e **A cada hora** (clientes), para preencher o cache sem esperar o horário.
 5. Clique em **Publish** e copie a **Production URL** do nó **Mensagem do simulador**.
 
 O nó **Configuração** define se a venda é enviada à API RevGás (`enviar_venda_revgas`: `nao` ou `sim`).
 
 ### 4. Simulador
-1. Abra `simulador/simulador-revgas.html` no navegador.
+1. Abra `simulador/simulador-revgas-limpo.html` no navegador.
 2. Cole a URL do webhook no painel da esquerda.
 3. Escolha um cliente (cada um é um "número" diferente) e converse. Os botões à direita testam os cenários principais.
 
@@ -141,14 +147,14 @@ select * from revgas.v_intencoes;           -- o que os clientes mais pedem
 ## Fluxo da conversa
 
 1. A mensagem chega e é **validada**: telefone com DDD e texto de até 1.000 caracteres.
-2. O fluxo busca no banco o **catálogo com estoque** e a **situação do cliente**: novo, com PIN, verificado ou bloqueado.
+2. O fluxo busca no banco o **catálogo com estoque**, as **formas de pagamento e bandeiras aceitas hoje** e a **situação do cliente**: novo, com PIN, verificado ou bloqueado.
 3. O **agente** conversa e usa as ferramentas `verificar_pin`, `criar_pin`, `meus_dados`, `meus_pedidos` e `base_conhecimento`.
 4. Com os dados completos, o sistema mostra o **resumo padronizado** com o preço do banco:
    ```
    📝 Resumo do seu pedido
    • 2x Botijão P13 (13 kg) — R$ 110,00 cada
    • Total: R$ 220,00
-   • Pagamento: Dinheiro (troco para R$ 250,00)
+   • Pagamento: Cartão de débito (Mastercard)
    • Entrega: Rua das Flores, 120 – Fátima – Teresina/PI
    Responda SIM para confirmar ou me diga o que quer corrigir.
    ```
@@ -162,17 +168,19 @@ select * from revgas.v_intencoes;           -- o que os clientes mais pedem
 
 | Tabela | Conteúdo | Campo na API RevGás |
 | --- | --- | --- |
-| `clientes` | telefone, nome, hash do PIN, verificação, consentimento | `Customer` |
+| `clientes` | telefone, nome, hash do PIN, verificação, consentimento, vínculo e situação na API | `Customer` (`id`, `name`, `last_sale`) |
 | `enderecos` | rua, número, bairro, cidade, UF, referência, CEP | `location`, `number`, `neighborhood`... |
 | `produtos` | código, nome, preço, `api_product_id`, estoque (cache) | `Product.id`, `stock_quantity` |
-| `pedidos` | status do bot, `status_revgas`, forma de pagamento, total, venda na API | `Sale` |
+| `pedidos` | status do bot, `status_revgas`, forma de pagamento, bandeira, total, venda na API | `Sale`, `SalePayment` |
 | `pedido_itens` | produto, quantidade, preço unitário, desconto | `SaleItem` |
 | `mensagens` | histórico com intenção (90 dias) | — |
 | `chamados` | pedidos de atendimento humano | — |
-| `eventos_seguranca` | auditoria de PIN e bloqueios | — |
+| `eventos_seguranca` | auditoria de PIN, bloqueios e verificações na API | — |
+| `formas_pagamento` | formas de pagamento da revenda (cache diário) | `PaymentType` |
+| `bandeiras_cartao` | bandeiras de cartão aceitas (cache diário) | `CardBrand` |
 | `revgas_memoria.n8n_chat_histories` | memória do agente (7 dias) | — |
 
-**Funções principais:** `registrar_pedido` (preço do banco, idempotência), `corpo_venda_api` (JSON exato do `POST /sales`, validado contra o schema oficial), `criar_pin` / `verificar_pin`, `consultar_cliente` / `consultar_pedidos` (só com verificação), `sincronizar_produtos` / `sincronizar_venda` (cache), `limpar_dados_antigos` e `anonimizar_cliente` (LGPD).
+**Funções principais:** `registrar_pedido` (preço do banco, idempotência), `corpo_venda_api` (JSON exato do `POST /sales`, validado contra o schema oficial), `criar_pin` / `verificar_pin`, `consultar_cliente` / `consultar_pedidos` (só com verificação), `sincronizar_produtos` / `sincronizar_venda` / `sincronizar_cliente` / `sincronizar_formas_pagamento` / `sincronizar_bandeiras` (cache), `formas_pagamento_ativas` (o que o bot pode oferecer hoje), `limpar_dados_antigos` e `anonimizar_cliente` (LGPD).
 
 ---
 
@@ -187,7 +195,8 @@ select * from revgas.v_intencoes;           -- o que os clientes mais pedem
 - **Defesa contra injeção de instruções:** a mensagem do cliente entra delimitada e sem os delimitadores, e o prompt manda tratá-la como dado.
 - **RLS** ligado em todas as tabelas. O schema `revgas` não fica exposto na API pública do Supabase.
 - **Conexão criptografada** (SSL) com o banco.
-- **Minimização de dados:** CPF, RG, sexo e data de nascimento, que existem na API, **não são guardados**.
+- **Minimização de dados:** CPF, RG, e-mail, sexo e data de nascimento, que existem na API, **não são guardados**. Da verificação de clientes ficam só o vínculo (`Customer.id`), o nome (se faltar), a data da última compra e o endereço (se o cliente ainda não tiver um).
+- **Pagamento sem dados de cartão:** o bot pergunta só a forma e a bandeira; o pagamento é feito na maquininha, na entrega.
 - **Retenção:** mensagens por 90 dias, memória por 7 dias e auditoria por 180 dias (`limpar_dados_antigos`). Há anonimização a pedido do cliente (`anonimizar_cliente`).
 - **Telefones mascarados** em todas as telas de consulta, como `(86) 9****-2233`.
 - **Simulador** escapa todo texto recebido, contra XSS.
@@ -197,6 +206,7 @@ select * from revgas.v_intencoes;           -- o que os clientes mais pedem
 | --- | --- |
 | O webhook do simulador é público e o telefone vem no corpo da requisição | Num canal real (Meta/Twilio), o número é garantido pelo provedor. No simulador, o **PIN** protege os dados. Próximo passo: exigir uma chave secreta no webhook. |
 | PIN de 4 dígitos | É limitado por natureza, mas o bloqueio após 3 erros impede tentativa e erro. |
+| `GET /customers` pode ser negado (403) para o token do projeto | O fluxo trata: o cliente fica com situação `sem_permissao` e o bot continua funcionando normalmente com o banco. |
 | Base de conhecimento em memória | Ela se perde se o n8n reiniciar. Próximo passo: usar pgvector no próprio Supabase. |
 
 ---
