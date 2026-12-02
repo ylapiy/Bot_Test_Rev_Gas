@@ -126,3 +126,17 @@ select 'bandeira', card_brand, descricao, ativo,
 
 -- 13) O QUE O BOT ESTÁ OFERECENDO AGORA (formas ativas ∩ formas que o bot sabe tratar)
 select revgas.formas_pagamento_ativas();
+
+-- 14) ENVIO DOS CLIENTES PARA A API (POST/PUT /customers, a cada 30 min)
+select id, revgas.mascarar_telefone(telefone) as telefone, nome, revgas_customer_id,
+       to_char(revgas_enviado_em at time zone 'America/Fortaleza', 'DD/MM HH24:MI') as enviado_em,
+       revgas_envio_tentativas as tentativas, revgas_envio_erro as erro
+  from revgas.clientes
+ order by id;
+
+-- 15) PEDIDOS QUE PRECISAM DE ATENÇÃO NO ENVIO (erro, aguardando ou presos em "enviando")
+select id, status, revgas_venda_id, envio_tentativas, envio_reenviar as vai_tentar_de_novo, erro_api,
+       to_char(criado_em at time zone 'America/Fortaleza', 'DD/MM HH24:MI') as criado
+  from revgas.pedidos
+ where revgas_venda_id is null
+ order by criado_em desc;

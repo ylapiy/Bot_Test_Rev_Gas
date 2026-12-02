@@ -9,6 +9,8 @@
 --      para o banco funcionar como CACHE da API (Customer, Product, Sale).
 --  v3: verificação regular dos clientes na API (GET /customers) e cache diário
 --      das formas de pagamento (GET /payment-types) e bandeiras (GET /card-brands).
+--  v4: envio periódico do cache para a API: clientes (POST/PUT /customers) e
+--      pedidos ainda não enviados (POST /sales), com controle de tentativas.
 -- =====================================================================
 
 -- ---------------------------------------------------------------------
@@ -51,6 +53,11 @@ create table if not exists revgas.clientes (
   revgas_verificado_em timestamptz,                -- última verificação em GET /customers
   revgas_situacao      text check (revgas_situacao in ('encontrado','nao_encontrado','sem_permissao','erro')),
   revgas_ultima_compra timestamptz,                -- Customer.last_sale
+  revgas_enviado_em    timestamptz,                -- último envio do cache (POST/PUT /customers)
+  revgas_enviado_hash  text,                       -- assinatura do que foi enviado (só reenvia se mudar)
+  revgas_envio_tentativas int not null default 0,
+  revgas_envio_tentado_em timestamptz,
+  revgas_envio_erro    text,
   -- De propósito NÃO guardamos cpf, rg, sexo nem aniversário (existem no Customer da API):
   -- o bot não precisa deles (minimização de dados, LGPD).
   criado_em            timestamptz not null default now(),
@@ -92,7 +99,7 @@ create table if not exists revgas.pedidos (
   cliente_id        bigint not null references revgas.clientes(id),
   endereco_id       bigint not null references revgas.enderecos(id),
   status            text not null default 'recebido'           -- etapa do lado do bot
-                    check (status in ('recebido','enviado_revgas','erro_api','cancelado')),
+                    check (status in ('recebido','enviando','enviado_revgas','erro_api','cancelado')),
   status_revgas     text check (status_revgas in ('CANCEL','OPEN','ACTIVE','WARNING','CONFIRM','CHECK')),  -- Sale.status
   canal             text not null default 'WHATSAPP' check (canal in ('DISK','SINO','WHATSAPP')),          -- Sale.channel
   entregador_nome   text,                                       -- Sale.deliverer_name
@@ -106,6 +113,9 @@ create table if not exists revgas.pedidos (
   valor_total       numeric(10,2) not null check (valor_total > 0),
   revgas_venda_id   bigint,
   erro_api          text,
+  envio_tentativas  int not null default 0,        -- quantas vezes tentou o POST /sales
+  envio_tentado_em  timestamptz,
+  envio_reenviar    boolean not null default false, -- erro temporário (429/503): pode tentar de novo
   observacoes       text check (char_length(observacoes) <= 255),
   sessao            text,
   chave_idempotencia text unique,                  -- impede pedido duplicado
@@ -220,8 +230,17 @@ begin
   update revgas.pedidos set status = 'recebido' where status in ('saiu_para_entrega','entregue');
   alter table revgas.pedidos drop constraint if exists pedidos_status_check;
   alter table revgas.pedidos add constraint pedidos_status_check
-    check (status in ('recebido','enviado_revgas','erro_api','cancelado'));
+    check (status in ('recebido','enviando','enviado_revgas','erro_api','cancelado'));
 end $$;
+-- v4
+alter table revgas.clientes add column if not exists revgas_enviado_em timestamptz;
+alter table revgas.clientes add column if not exists revgas_enviado_hash text;
+alter table revgas.clientes add column if not exists revgas_envio_tentativas int not null default 0;
+alter table revgas.clientes add column if not exists revgas_envio_tentado_em timestamptz;
+alter table revgas.clientes add column if not exists revgas_envio_erro text;
+alter table revgas.pedidos  add column if not exists envio_tentativas int not null default 0;
+alter table revgas.pedidos  add column if not exists envio_tentado_em timestamptz;
+alter table revgas.pedidos  add column if not exists envio_reenviar boolean not null default false;
 
 -- ---------------------------------------------------------------------
 -- 3. Atualiza "atualizado_em" automaticamente
@@ -524,7 +543,12 @@ returns void language sql security definer set search_path = revgas, extensions 
      set revgas_venda_id = p_venda_id,
          status = case when p_venda_id is not null then 'enviado_revgas' else 'erro_api' end,
          status_revgas = case when p_venda_id is not null then coalesce(status_revgas, 'ACTIVE') else status_revgas end,
-         erro_api = left(p_erro, 500)
+         erro_api = case when p_venda_id is not null then null else left(p_erro, 500) end,
+         envio_tentativas = envio_tentativas + 1,
+         envio_tentado_em = now(),
+         -- só reenvia quando a API disse claramente que não processou (limite ou fora do ar).
+         -- Outros erros (ou sem resposta) podem ter criado a venda: um atendente confere, para não duplicar.
+         envio_reenviar = p_venda_id is null and coalesce(p_erro, '') ~ '^HTTP (429|503):'
    where id = p_pedido_id
 $$;
 
@@ -765,6 +789,129 @@ begin
 end $$;
 
 -- ---------------------------------------------------------------------
+-- 7c. Envio periódico do cache para a API (clientes e pedidos)
+-- ---------------------------------------------------------------------
+-- Corpo do POST/PUT /customers (schema CustomerCreateUpdate) com os dados que o bot tem.
+-- Só nome, telefone e endereço principal: o bot não coleta CPF, RG, e-mail etc.
+create or replace function revgas.corpo_cliente_api(p_cliente_id bigint) returns jsonb
+language sql stable security definer set search_path = revgas, extensions as $$
+  select jsonb_strip_nulls(jsonb_build_object(
+    'type', 'PHYSICAL',
+    'name', c.nome,
+    'phones', jsonb_build_array('55' || c.telefone),
+    'location', e.rua, 'number', e.numero, 'neighborhood', e.bairro,
+    'complement', nullif(e.complemento, ''), 'landmark', nullif(e.referencia, ''),
+    'postal_code', e.cep, 'city', e.cidade, 'state_federation', e.uf))
+  from revgas.clientes c
+  left join lateral (select * from revgas.enderecos x where x.cliente_id = c.id
+                      order by x.principal desc, x.criado_em desc limit 1) e on true
+  where c.id = p_cliente_id
+$$;
+
+-- Clientes cujo cache precisa ir para a API:
+--   criar     = conferido em GET /customers e NÃO existe lá (evita cadastro duplicado);
+--   atualizar = já tem Customer.id e os dados mudaram desde o último envio.
+-- Só clientes que já fizeram pedido (consentimento registrado), com nome e endereço.
+create or replace function revgas.clientes_para_enviar(p_limite int default 10)
+returns table (cliente_id bigint, acao text, revgas_customer_id bigint, corpo jsonb, assinatura text)
+language sql stable security definer set search_path = revgas, extensions as $$
+  select c.id,
+         case when c.revgas_customer_id is null then 'criar' else 'atualizar' end,
+         c.revgas_customer_id, x.corpo, md5(x.corpo::text)
+    from revgas.clientes c
+    cross join lateral (select revgas.corpo_cliente_api(c.id) as corpo) x
+   where c.telefone ~ '^[0-9]{10,11}$'                       -- ignora anonimizados
+     and c.consentimento_lgpd_em is not null
+     and c.nome is not null
+     and exists (select 1 from revgas.enderecos e where e.cliente_id = c.id)
+     and (   (c.revgas_customer_id is null and c.revgas_situacao = 'nao_encontrado')
+          or (c.revgas_customer_id is not null and c.revgas_enviado_hash is distinct from md5(x.corpo::text)))
+     and (c.revgas_envio_tentativas < 5 or c.revgas_envio_tentado_em < now() - interval '24 hours')
+     and (c.revgas_envio_tentado_em is null or c.revgas_envio_erro is null
+          or c.revgas_envio_tentado_em < now() - interval '1 hour')
+   order by c.revgas_envio_tentado_em nulls first, c.id
+   limit least(greatest(coalesce(p_limite, 10), 1), 50)
+$$;
+
+-- Grava o resultado do POST/PUT /customers.
+create or replace function revgas.registrar_envio_cliente(p_cliente_id bigint, p_acao text, p_status int,
+                                                         p_resposta jsonb, p_assinatura text)
+returns jsonb language plpgsql security definer set search_path = revgas, extensions as $$
+declare v_id bigint;
+begin
+  if not exists (select 1 from revgas.clientes where id = p_cliente_id) then
+    return jsonb_build_object('resultado', 'cliente_local_inexistente');
+  end if;
+  if p_status in (200, 201) then
+    v_id := coalesce(nullif(p_resposta #>> '{data,id}', ''), nullif(p_resposta ->> 'id', ''))::bigint;
+    update revgas.clientes c
+       set revgas_customer_id = case when c.revgas_customer_id is null and v_id is not null
+                                      and not exists (select 1 from revgas.clientes o
+                                                       where o.revgas_customer_id = v_id and o.id <> c.id)
+                                     then v_id else c.revgas_customer_id end,
+           revgas_situacao = 'encontrado',
+           revgas_enviado_em = now(), revgas_enviado_hash = p_assinatura,
+           revgas_envio_tentativas = 0, revgas_envio_tentado_em = now(), revgas_envio_erro = null
+     where c.id = p_cliente_id;
+    insert into revgas.eventos_seguranca (cliente_id, tipo, detalhe)
+    values (p_cliente_id, 'cliente_enviado_api', p_acao || ' Customer ' || coalesce(v_id::text, '?'));
+    return jsonb_build_object('resultado', 'ok', 'revgas_customer_id', v_id);
+  end if;
+  update revgas.clientes
+     set revgas_envio_tentativas = revgas_envio_tentativas + 1, revgas_envio_tentado_em = now(),
+         revgas_envio_erro = left('HTTP ' || coalesce(p_status::text, 'sem resposta') || ': '
+                                  || coalesce(p_resposta::text, ''), 300),
+         revgas_situacao = case when p_status in (401, 403) then 'sem_permissao' else revgas_situacao end
+   where id = p_cliente_id;
+  return jsonb_build_object('resultado', 'erro', 'status', p_status);
+end $$;
+
+-- Pedidos que ainda não estão na API. Reserva cada um (status 'enviando') para não ser
+-- enviado duas vezes, mesmo se o envio na hora (enviar_venda_revgas = sim) também estiver ligado.
+--   - 'recebido' há mais de 5 minutos;
+--   - 'erro_api' com erro temporário (429/503), até 3 tentativas, 15 min entre elas;
+--   - só pedidos recentes (p_max_horas): pedido antigo não vira entrega nova sem um atendente ver.
+--   - precisa de cliente na API (o do próprio cliente ou o padrão informado).
+create or replace function revgas.pedidos_para_enviar(p_customer_padrao bigint, p_establishment_id bigint,
+                                                     p_max_horas int default 3, p_limite int default 10)
+returns table (pedido_id bigint, corpo jsonb)
+language plpgsql security definer set search_path = revgas, extensions as $$
+begin
+  return query
+  with alvo as (
+    select p.id
+      from revgas.pedidos p
+      join revgas.clientes c on c.id = p.cliente_id
+     where p.revgas_venda_id is null
+       and p.criado_em > now() - make_interval(hours => least(greatest(coalesce(p_max_horas, 3), 1), 48))
+       and coalesce(c.revgas_customer_id, p_customer_padrao) is not null
+       and (   (p.status = 'recebido' and p.criado_em < now() - interval '5 minutes')
+            or (p.status = 'erro_api' and p.envio_reenviar and p.envio_tentativas < 3
+                and p.envio_tentado_em < now() - interval '15 minutes'))
+     order by p.criado_em
+     limit least(greatest(coalesce(p_limite, 10), 1), 50)
+     for update of p skip locked),
+  reservado as (
+    update revgas.pedidos p set status = 'enviando', envio_tentado_em = now()
+      from alvo where p.id = alvo.id
+    returning p.id)
+  select r.id, revgas.corpo_venda_api(r.id, p_customer_padrao, p_establishment_id)
+    from reservado r order by r.id;
+end $$;
+
+-- Pedidos presos em 'enviando' (o n8n caiu no meio do envio): ninguém sabe se a venda foi criada,
+-- então viram erro para um atendente conferir na RevGás (não reenvia sozinho).
+create or replace function revgas.liberar_envios_travados() returns int
+language sql security definer set search_path = revgas, extensions as $$
+  with x as (
+    update revgas.pedidos set status = 'erro_api', envio_reenviar = false,
+           erro_api = 'Envio interrompido: conferir na RevGás se a venda foi criada'
+     where status = 'enviando' and envio_tentado_em < now() - interval '15 minutes'
+    returning 1)
+  select count(*)::int from x
+$$;
+
+-- ---------------------------------------------------------------------
 -- 8. LGPD: apagar dados antigos e atender pedido de exclusão
 -- ---------------------------------------------------------------------
 create or replace function revgas.limpar_dados_antigos() returns jsonb
@@ -866,6 +1013,8 @@ grant execute on function
   revgas.formas_pagamento_ativas(), revgas.sincronizar_formas_pagamento(jsonb),
   revgas.sincronizar_bandeiras(jsonb), revgas.clientes_para_verificar(int),
   revgas.sincronizar_cliente(text, int, jsonb),
+  revgas.clientes_para_enviar(int), revgas.registrar_envio_cliente(bigint, text, int, jsonb, text),
+  revgas.pedidos_para_enviar(bigint, bigint, int, int), revgas.liberar_envios_travados(),
   revgas.registrar_mensagem(text, text, text, text, text), revgas.abrir_chamado(text, text, text)
 to n8n_bot;
 -- garantir_cliente, limpar_dados_antigos e anonimizar_cliente ficam só para o administrador.
@@ -915,6 +1064,8 @@ from (
                    case when c.pin_bloqueado_ate > now() then 'BLOQUEADO' end,
                    case when c.verificado_ate > now() then 'verificado agora' end,
                    'API: ' || coalesce(c.revgas_situacao, 'não verificado'),
+                   case when c.revgas_enviado_em is not null then 'enviado à API' end,
+                   case when c.revgas_envio_erro is not null then 'ERRO ENVIO' end,
                    case when c.revgas_customer_id is not null then 'Customer ' || c.revgas_customer_id end) as resumo
     from revgas.clientes c
   union all

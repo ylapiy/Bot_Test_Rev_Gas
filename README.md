@@ -37,6 +37,8 @@ flowchart LR
     M -->|resposta| C
     S[Agendamentos<br/>10 min · 1 h · diário] -->|GET /products, /sales/id<br/>/customers<br/>/payment-types, /card-brands| API
     S -->|atualiza cache| DB
+    E[Envio periódico<br/>30 min · 10 min] -->|POST/PUT /customers<br/>POST /sales| API
+    DB -->|clientes e pedidos<br/>pendentes| E
 ```
 
 - O **banco** é a fonte rápida de dados: catálogo, estoque, clientes, pedidos e memória da conversa.
@@ -47,6 +49,13 @@ flowchart LR
 | A cada 10 minutos | estoque dos produtos e status das vendas em aberto | `GET /products`, `GET /sales/{id}` |
 | A cada hora | até 20 clientes por vez; cada cliente é conferido no máximo 1 vez por dia | `GET /customers?phone=` |
 | Todo dia às 6h | formas de pagamento e bandeiras de cartão aceitas pela revenda | `GET /payment-types`, `GET /card-brands` |
+
+E no sentido contrário, o cache do bot é **enviado para a API** (desligado por padrão, ver [Envio para a API](#envio-para-a-api)):
+
+| Frequência | O que é enviado | Endpoint |
+| --- | --- | --- |
+| A cada 30 minutos | clientes novos (que não existem na RevGás) e clientes cujo nome ou endereço mudou | `POST /customers`, `PUT /customers/{id}` |
+| A cada 10 minutos | pedidos que ainda não estão na RevGás | `POST /sales` |
 - A **IA** conversa e coleta dados. **Preço, total, regras de PIN e permissões ficam no banco**, não no prompt.
 
 ---
@@ -78,9 +87,10 @@ banco/
   consultas_revgas.sql         # consultas de conferência e análise
   usar_views_painel.sql        # consultas prontas usando as views
 n8n/
-  revgas-chatbot-v5-limpo.json # fluxo do n8n (importar)
+  revgas-chatbot-v6-limpo.json # fluxo do n8n (importar)
 simulador/
   simulador-revgas-limpo.html  # simulador de WhatsApp (abrir no navegador)
+privado-com-env/               # NÃO vai para o GitHub (.gitignore): versões com senha e URL reais
 README.md
 ```
 
@@ -122,13 +132,29 @@ O script cria o schema `revgas`, as tabelas, as funções, os produtos de exempl
 > Use o **Session pooler**: a conexão direta do Supabase é só IPv6 e o n8n Cloud não alcança.
 
 ### 3. Fluxo
-1. Importe `n8n/revgas-chatbot-v5-limpo.json` (**Workflows → Import from File**).
+1. Importe `n8n/revgas-chatbot-v6-limpo.json` (**Workflows → Import from File**).
 2. Abra os nós com alerta e escolha as credenciais.
 3. Execute o gatilho **Carregar base de conhecimento**, para carregar os documentos da busca vetorial.
 4. Execute uma vez os gatilhos **Todo dia às 6h** (formas de pagamento e bandeiras), **A cada 10 minutos** (estoque) e **A cada hora** (clientes), para preencher o cache sem esperar o horário.
 5. Clique em **Publish** e copie a **Production URL** do nó **Mensagem do simulador**.
 
-O nó **Configuração** define se a venda é enviada à API RevGás (`enviar_venda_revgas`: `nao` ou `sim`).
+O nó **Configuração** define se a venda é enviada à API RevGás na hora (`enviar_venda_revgas`: `nao` ou `sim`). Os nós **Config. envio de clientes** e **Config. envio de pedidos** ligam o envio periódico (veja abaixo).
+
+### Envio para a API
+Tudo começa **desligado**, porque cria registros reais na RevGás. Para ligar, troque `nao` por `sim`:
+
+| Nó | Campo | O que faz |
+| --- | --- | --- |
+| Config. envio de clientes | `enviar_clientes_api` | Cria (`POST`) ou atualiza (`GET` + `PUT`) clientes na RevGás. |
+| Config. envio de pedidos | `enviar_pedidos_api` | Envia pedidos pendentes (`POST /sales`). |
+| Config. envio de pedidos | `revgas_cliente_padrao` | Cliente usado quando o cliente do pedido ainda não existe na RevGás. Deixe vazio para esperar o cadastro dele. |
+| Config. envio de pedidos | `max_horas` | Pedidos mais antigos que isso não são enviados sozinhos (padrão 3). |
+
+Regras de segurança do envio:
+- **Sem cadastro duplicado:** um cliente só é criado depois que a verificação (`GET /customers`) confirmou que ele não existe lá.
+- **Sem apagar dados da RevGás:** na atualização, o fluxo lê o cadastro atual e junta com o do bot. CPF, e-mail e limite de crédito de lá são mantidos, e o endereço novo informado pelo cliente substitui o antigo. Esses dados passam só pela execução e não são gravados no banco do bot.
+- **Só reenvia quando algo muda:** o banco guarda uma assinatura do que foi enviado.
+- **Sem venda duplicada:** cada pedido é reservado (`enviando`) antes do `POST`. Só os erros 429 e 503 são tentados de novo (até 3 vezes). Qualquer outro erro, ou um envio interrompido, fica como `erro_api` para um atendente conferir na RevGás.
 
 ### 4. Simulador
 1. Abra `simulador/simulador-revgas-limpo.html` no navegador.
@@ -171,7 +197,7 @@ select * from revgas.v_intencoes;           -- o que os clientes mais pedem
 | `clientes` | telefone, nome, hash do PIN, verificação, consentimento, vínculo e situação na API | `Customer` (`id`, `name`, `last_sale`) |
 | `enderecos` | rua, número, bairro, cidade, UF, referência, CEP | `location`, `number`, `neighborhood`... |
 | `produtos` | código, nome, preço, `api_product_id`, estoque (cache) | `Product.id`, `stock_quantity` |
-| `pedidos` | status do bot, `status_revgas`, forma de pagamento, bandeira, total, venda na API | `Sale`, `SalePayment` |
+| `pedidos` | status do bot, `status_revgas`, forma de pagamento, bandeira, total, venda na API, tentativas de envio | `Sale`, `SalePayment` |
 | `pedido_itens` | produto, quantidade, preço unitário, desconto | `SaleItem` |
 | `mensagens` | histórico com intenção (90 dias) | — |
 | `chamados` | pedidos de atendimento humano | — |
@@ -180,7 +206,7 @@ select * from revgas.v_intencoes;           -- o que os clientes mais pedem
 | `bandeiras_cartao` | bandeiras de cartão aceitas (cache diário) | `CardBrand` |
 | `revgas_memoria.n8n_chat_histories` | memória do agente (7 dias) | — |
 
-**Funções principais:** `registrar_pedido` (preço do banco, idempotência), `corpo_venda_api` (JSON exato do `POST /sales`, validado contra o schema oficial), `criar_pin` / `verificar_pin`, `consultar_cliente` / `consultar_pedidos` (só com verificação), `sincronizar_produtos` / `sincronizar_venda` / `sincronizar_cliente` / `sincronizar_formas_pagamento` / `sincronizar_bandeiras` (cache), `formas_pagamento_ativas` (o que o bot pode oferecer hoje), `limpar_dados_antigos` e `anonimizar_cliente` (LGPD).
+**Funções principais:** `registrar_pedido` (preço do banco, idempotência), `corpo_venda_api` (JSON exato do `POST /sales`, validado contra o schema oficial), `criar_pin` / `verificar_pin`, `consultar_cliente` / `consultar_pedidos` (só com verificação), `sincronizar_produtos` / `sincronizar_venda` / `sincronizar_cliente` / `sincronizar_formas_pagamento` / `sincronizar_bandeiras` (cache), `formas_pagamento_ativas` (o que o bot pode oferecer hoje), `corpo_cliente_api` / `clientes_para_enviar` / `registrar_envio_cliente` e `pedidos_para_enviar` / `liberar_envios_travados` (envio periódico), `limpar_dados_antigos` e `anonimizar_cliente` (LGPD).
 
 ---
 
